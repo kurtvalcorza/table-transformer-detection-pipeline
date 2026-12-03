@@ -369,4 +369,4 @@ def test_ttd_m2_no_escaped_braces_and_both_hosts_are_named(notebook):
     assert "{{" not in markdown and "}}" not in markdown
     assert "`[A-Za-z0-9_.:-]{1,64}`" in markdown and "`{id, image, boxes}`" in markdown
     access = next(line for line in markdown.splitlines() if line.startswith("- **External access:**"))
-    assert "Hugging Face Hub" in access and "static.openfoodfacts.org" in access and "No GitHub access" not in markdown
+    assert "Hugging Face Hub" in access and "images.openfoodfacts.org" in access and "No GitHub access" not in markdown
