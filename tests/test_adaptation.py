@@ -128,7 +128,7 @@ def test_pinned_record_table_is_complete_and_traceable():
         all(0.0 <= float(v) <= 1.0 for chunk in r[7].split(";") for v in chunk.split(","))
         for r in SAMPLE_RECORDS
     )
-    assert sm.image_url(SAMPLE_RECORDS[0][2]).startswith("https://static.openfoodfacts.org/images/products/")
+    assert sm.image_url(SAMPLE_RECORDS[0][2]).startswith("https://images.openfoodfacts.org/images/products/")
     assert sum(r[5] for r in SAMPLE_RECORDS) == sm.CORPUS_BYTES
     assert sum(SAMPLE_SPLIT.values()) == 119 and set(SAMPLE_SPLIT) == {"train", "validation", "test"}
 
@@ -186,9 +186,86 @@ def test_fetch_with_backoff_retries_throttled_responses_and_honours_retry_after(
 
     calls.clear()
     monkeypatch.setattr(sm.urllib.request, "urlopen", always_429)
-    with pytest.raises(urllib.error.HTTPError):
+    with pytest.raises(RuntimeError, match=r"https://example\.invalid/z\.jpg.*429") as excinfo:
         sm._fetch_with_backoff("https://example.invalid/z.jpg", sleep=sleeps.append)
+    assert isinstance(excinfo.value.__cause__, urllib.error.HTTPError)
     assert len(calls) == sm.FETCH_MAX_ATTEMPTS and len(sleeps) == sm.FETCH_MAX_ATTEMPTS - 1
+
+
+class _FetchResponse:
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def read(self):
+        return self.payload
+
+
+def _backoff_sequence(n):
+    return [2.0 * 2**i for i in range(n)]
+
+
+def test_fetch_with_backoff_retries_connection_resets_then_returns_the_bytes(monkeypatch):
+    import urllib.error
+
+    calls = []
+    sleeps = []
+
+    def flaky_urlopen(request, timeout):
+        calls.append((request.full_url, timeout))
+        if len(calls) == 1:  # reset while connecting: urllib wraps it in URLError
+            raise urllib.error.URLError(ConnectionResetError(104, "Connection reset by peer"))
+        if len(calls) == 2:  # reset while reading the body: raised bare
+            raise ConnectionResetError(104, "Connection reset by peer")
+        return _FetchResponse(b"payload")
+
+    monkeypatch.setattr(sm.urllib.request, "urlopen", flaky_urlopen)
+    assert sm._fetch_with_backoff("https://example.invalid/r.jpg", sleep=sleeps.append) == b"payload"
+    assert len(calls) == 3 and sleeps == _backoff_sequence(2)
+    assert all(timeout == sm.FETCH_TIMEOUT_SECONDS for _url, timeout in calls)
+    assert sm.FETCH_TIMEOUT_SECONDS < 180
+
+
+def test_fetch_with_backoff_gives_up_on_persistent_timeouts_naming_the_url(monkeypatch):
+    import urllib.error
+
+    calls = []
+    sleeps = []
+
+    def always_times_out(request, timeout):
+        calls.append(request.full_url)
+        if len(calls) % 2:  # read timeout: raised bare (`socket.timeout` is an alias of `TimeoutError`)
+            raise TimeoutError("The read operation timed out")
+        raise urllib.error.URLError(TimeoutError("timed out"))  # connect timeout: wrapped by urllib
+
+    monkeypatch.setattr(sm.urllib.request, "urlopen", always_times_out)
+    with pytest.raises(RuntimeError, match=r"https://example\.invalid/t\.jpg.*timed out") as excinfo:
+        sm._fetch_with_backoff("https://example.invalid/t.jpg", sleep=sleeps.append)
+    assert isinstance(excinfo.value.__cause__, urllib.error.URLError)  # the last of the six attempts
+    assert len(calls) == sm.FETCH_MAX_ATTEMPTS
+    assert sleeps == _backoff_sequence(sm.FETCH_MAX_ATTEMPTS - 1)  # [2, 4, 8, 16, 32]
+
+
+def test_fetch_with_backoff_does_not_retry_a_404(monkeypatch):
+    import email.message
+    import urllib.error
+
+    calls = []
+    sleeps = []
+
+    def not_found(request, timeout):
+        calls.append(request.full_url)
+        raise urllib.error.HTTPError(request.full_url, 404, "Not Found", email.message.Message(), None)
+
+    monkeypatch.setattr(sm.urllib.request, "urlopen", not_found)
+    with pytest.raises(urllib.error.HTTPError):
+        sm._fetch_with_backoff("https://example.invalid/n.jpg", sleep=sleeps.append)
+    assert len(calls) == 1 and sleeps == []
 
 
 def test_fetch_corpus_verifies_each_file_and_caches(tmp_path, monkeypatch, forbid_model_imports):

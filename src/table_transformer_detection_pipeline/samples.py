@@ -42,7 +42,8 @@ CORPUS_RELEASE = (
     "openfoodfacts/nutrition-table-detection v1.1 validation split (Hugging Face Hub commit d59dcee8), "
     "served originals pinned 2026-09-19"
 )
-CORPUS_BASE_URL = "https://static.openfoodfacts.org/images/products/"
+# `static.openfoodfacts.org`, where the files were pinned, 301-redirects here: same bytes, one hop fewer.
+CORPUS_BASE_URL = "https://images.openfoodfacts.org/images/products/"
 CORPUS_LICENSE = "CC BY-SA 3.0 (Open Food Facts images; boxes from the Open Food Facts dataset, ODbL)"
 CORPUS_BYTES = 129_318_620
 CORPUS_LONGEST_SIDE = 1280  # served originals (up to 5,312 px) are downscaled to this at read time
@@ -1409,36 +1410,53 @@ def image_url(path: str) -> str:
 FETCH_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 FETCH_MAX_ATTEMPTS = 6
 FETCH_SPACING_SECONDS = 0.5  # polite spacing between requests to the image host
+# Per-attempt socket timeout (connect, and each blocking read): a stalled connection is abandoned and
+# retried after this long. The slowest of 121 whole-photograph fetches in a 2026-12-03 probe took 24.3 s
+# (median 3.9 s).
+FETCH_TIMEOUT_SECONDS = 60
+# Connection-level failures worth another attempt: resets, refusals and timeouts. `socket.timeout` is an alias
+# of `TimeoutError`; a `URLError` that is not an `HTTPError` wraps a failure raised while connecting.
+FETCH_RETRY_ERRORS = (urllib.error.URLError, ConnectionError, TimeoutError)
 
 
 def _fetch_with_backoff(url: str, *, sleep: Any = time.sleep) -> bytes:
-    """GET `url`; on a throttled or transient status retry with exponential backoff, honouring `Retry-After`.
+    """GET `url`, retrying a throttled or transient status (429 / 5xx) and a connection reset or timeout.
 
-    Any other status, a digest mismatch (checked by the caller) or exhaustion of the attempts raises.
+    Retries back off exponentially from 2 s, honouring `Retry-After`, for at most `FETCH_MAX_ATTEMPTS`
+    attempts of `FETCH_TIMEOUT_SECONDS` each. Any other HTTP status raises at once; exhausting the attempts
+    raises a `RuntimeError` naming the URL and the last failure. The caller checks the digest.
     """
     delay = 2.0
+    last: BaseException | None = None
     for attempt in range(1, FETCH_MAX_ATTEMPTS + 1):
         request = urllib.request.Request(url, headers={"User-Agent": "dimer-table-transformer-tutorial/1.0"})
+        wait = delay
         try:
-            with urllib.request.urlopen(request, timeout=180) as response:  # noqa: S310 (pinned https URL)
+            with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT_SECONDS) as response:  # noqa: S310
                 return response.read()
         except urllib.error.HTTPError as error:
-            if error.code not in FETCH_RETRY_STATUSES or attempt == FETCH_MAX_ATTEMPTS:
+            if error.code not in FETCH_RETRY_STATUSES:
                 raise
+            last = error
             retry_after = error.headers.get("Retry-After") if error.headers is not None else None
-            wait = delay
             if retry_after is not None and re.fullmatch(r"\d+(\.\d+)?", retry_after.strip()):
                 wait = max(wait, float(retry_after))
+        except FETCH_RETRY_ERRORS as error:
+            last = error
+        if attempt < FETCH_MAX_ATTEMPTS:
             sleep(min(wait, 120.0))
             delay *= 2
-    raise RuntimeError("unreachable")  # pragma: no cover
+    raise RuntimeError(
+        f"could not fetch {url} after {FETCH_MAX_ATTEMPTS} attempts; last failure: {last!r}"
+    ) from last
 
 
 def fetch_corpus(*, cache_dir: str | Path | None = None, fetcher: Any = None) -> dict[str, bytes]:
     """Return every pinned photograph (bytes keyed by record id) from the cache or the Open Food Facts host.
 
     Every file is refused on a byte-size or SHA-256 mismatch against `SAMPLE_RECORDS`. Network fetches are
-    spaced `FETCH_SPACING_SECONDS` apart and retried with backoff on 429 / 5xx (the host throttles bursts).
+    spaced `FETCH_SPACING_SECONDS` apart and retried with backoff on 429 / 5xx (the host throttles bursts)
+    and on a connection reset or timeout.
     """
     cache = Path(cache_dir) if cache_dir is not None else DEFAULT_CACHE_DIR
     cache.mkdir(parents=True, exist_ok=True)
